@@ -261,3 +261,7 @@ export ANDROID_HOME=$HOME/android-sdk   # 按你的 SDK 路径改
 公开源码供学习与审计，未经作者许可不得再分发或商用。第三方组件见
 `NOTICE.md`（ZXing Apache-2.0、WebRTC BSD-3-Clause）。借鉴 Telegram/微信
 的功能体验，未使用其代码、素材或商标。
+
+## 社区
+
+LINUX DO：https://linux.do
