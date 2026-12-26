@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>雄聊桌面端 · 扫码登录</title>
+<style>
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: linear-gradient(160deg,#0a1128,#0e1e42 50%,#1d6fd1); color:#f5f8ff;
+    min-height:100vh; margin:0; display:flex; align-items:center; justify-content:center; }
+  .glass { background:linear-gradient(150deg,rgba(255,255,255,.16),rgba(255,255,255,.05));
+    border:1px solid rgba(255,255,255,.35); border-radius:28px; backdrop-filter:blur(18px);
+    box-shadow:0 18px 50px rgba(0,0,0,.35); padding:36px; max-width:640px; width:92%;
+    text-align:center; }
+  h1 { color:#ffd95e; margin:0 0 6px; }
+  .sub { color:#9db4d8; line-height:1.7; font-size:14px; }
+  #qr { width:240px; height:240px; border-radius:18px; background:#fff; padding:10px; margin:18px auto; }
+  textarea { width:100%; height:76px; border-radius:14px; border:1px solid rgba(255,255,255,.35);
+    background:rgba(10,17,40,.55); color:#f5f8ff; padding:10px; font-size:12px; }
+  #status { margin-top:14px; color:#ffd95e; }
+  #session { text-align:left; margin-top:16px; font-size:14px; line-height:1.8;
+    max-height:320px; overflow:auto; }
+  .msg { background:rgba(255,255,255,.08); border-radius:12px; padding:8px 12px; margin:6px 0; }
+</style>
+</head>
+<body>
+<div class="glass">
+  <h1>雄聊桌面端</h1>
+  <p class="sub">用手机雄聊扫这个二维码，或在手机「设置 → 电脑扫码登录」粘贴下面的登录码并确认。<br>
+  会话通过公共加密中继同步，电脑端临时密钥解密，中继只能看到密文。</p>
+  <img id="qr" alt="登录二维码">
+  <textarea id="code" readonly></textarea>
+  <div id="status">正在生成临时密钥…</div>
+  <div id="session"></div>
+</div>
+<script>
+const RELAYS = ["https://ntfy.sh","https://ntfy.envs.net","https://ntfy.adminforge.de"];
+const enc = new TextEncoder(), dec = new TextDecoder();
+function b64(buf){let s="";new Uint8Array(buf).forEach(b=>s+=String.fromCharCode(b));return btoa(s);}
+function unb64(s){const bin=atob(s);const out=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)out[i]=bin.charCodeAt(i);return out;}
+function b64url(buf){return b64(buf).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");}
+async function sha256Hex(text){
+  const h=await crypto.subtle.digest("SHA-256",enc.encode(text));
+  return [...new Uint8Array(h)].map(b=>b.toString(16).padStart(2,"0")).join("");
+}
+let desktopKeys=null, desktopPubB64="";
+async function init(){
+  desktopKeys=await crypto.subtle.generateKey(
+    {name:"ECDH",namedCurve:"P-256"},true,["deriveBits"]);
+  const spki=await crypto.subtle.exportKey("spki",desktopKeys.publicKey);
+  desktopPubB64=b64(spki);
+  const code="XLQR1."+b64url(enc.encode(JSON.stringify({pub:desktopPubB64})));
+  document.getElementById("code").value=code;
+  document.getElementById("qr").src=
+    "https://api.qrserver.com/v1/create-qr-code/?size=480x480&data="+encodeURIComponent(code);
+  document.getElementById("status").textContent="等待手机确认…";
+  poll();
+}
+async function sharedKey(peerPubB64){
+  const peer=await crypto.subtle.importKey("spki",unb64(peerPubB64),
+    {name:"ECDH",namedCurve:"P-256"},false,[]);
+  const secret=await crypto.subtle.deriveBits(
+    {name:"ECDH",public:peer},desktopKeys.privateKey,256);
+  const label=enc.encode("xiongliao-v1");
+  const joined=new Uint8Array(secret.byteLength+label.length);
+  joined.set(new Uint8Array(secret),0); joined.set(label,secret.byteLength);
+  const keyBytes=await crypto.subtle.digest("SHA-256",joined);
+  return crypto.subtle.importKey("raw",keyBytes,{name:"AES-GCM"},false,["decrypt"]);
+}
+async function decryptBundle(bundle){
+  // v2 sealed sender: {kind:"dm", eph, ct, sig}; ct = iv(12) || AES-GCM
+  const key=await sharedKey(bundle.eph);
+  const blob=unb64(bundle.ct);
+  const plain=await crypto.subtle.decrypt(
+    {name:"AES-GCM",iv:blob.slice(0,12)},key,blob.slice(12));
+  const inner=JSON.parse(dec.decode(plain));
+  return inner; // {senderPub, senderName, payload}
+}
+async function poll(){
+  const topic="xl-"+(await sha256Hex(desktopPubB64)).substring(0,32);
+  while(true){
+    for(const relay of RELAYS){
+      try{
+        const r=await fetch(relay+"/"+topic+"/json?poll=1&since=10m");
+        if(!r.ok) continue;
+        const text=await r.text();
+        for(const line of text.split("\n")){
+          if(!line.trim()) continue;
+          const ev=JSON.parse(line);
+          let msg=ev.message||"";
+          if(ev.attachment&&ev.attachment.url){
+            const full=ev.attachment.url.startsWith("/")
+              ? relay+ev.attachment.url : ev.attachment.url;
+            msg=await (await fetch(full)).text();
+          }
+          if(!msg.startsWith("{")) continue;
+          const bundle=JSON.parse(msg);
+          if(bundle.kind!=="dm") continue;
+          try{
+            const inner=await decryptBundle(bundle);
+            if(inner.payload&&inner.payload.type==="qr-login-session"){
+              showSession(inner);
+              return;
+            }
+          }catch(e){/* not for us */}
+        }
+      }catch(e){/* try next relay */}
+    }
+    await new Promise(r=>setTimeout(r,4000));
+  }
+}
+function showSession(inner){
+  const p=inner.payload;
+  document.getElementById("status").textContent=
+    "✅ 已登录："+p.name+(p.handle?" @"+p.handle:"");
+  let html="<p>联系人 "+((p.contacts||[]).length)+" 人 · 聊天 "+
+    ((p.chats||[]).length)+" 个 · 最近消息 "+((p.recentMessages||[]).length)+" 条</p>";
+  for(const m of (p.recentMessages||[]).slice(-30)){
+    html+='<div class="msg"><b>'+escapeHtml(m.senderName||"")+"</b>："+
+      escapeHtml(m.body||("["+(m.kind||"消息")+"]"))+"</div>";
+  }
+  document.getElementById("session").innerHTML=html;
+}
+function escapeHtml(s){return String(s).replace(/[&<>"']/g,
+  c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+init();
+</script>
+</body>
+</html>

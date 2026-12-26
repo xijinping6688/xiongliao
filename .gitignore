@@ -1,0 +1,25 @@
+# signing / secrets — never commit
+*.keystore
+*.jks
+*.pem
+*.key
+.env
+.env.*
+credentials*
+*secret*
+
+# build outputs
+build/
+*.apk
+*.aab
+*.dex
+*.class
+
+# downloaded dependencies (build.sh fetches + verifies)
+libs/*.jar
+libs/*.aar
+
+# local junk
+.DS_Store
+*.log
+archive/
